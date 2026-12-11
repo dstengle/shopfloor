@@ -19,6 +19,11 @@ GF_VERSION = "3.12"
 GF_URL = ("https://github.com/GrammaticalFramework/gf-core/releases/download/release-3.12/"
           "gf-3.12-ubuntu-24.04.deb")
 GF_SHA256 = "17aa5452b713f1e00a0755a1bad998a926acbffb96eefde2c3800ca72536b4d8"
+GF_MACOS_URL = ("https://github.com/GrammaticalFramework/gf-core/releases/download/release-3.12/"
+                "gf-3.12-macos-arm.pkg")
+GF_MACOS_SHA256 = "661580906d71fda01c3b3614311de5273f512ca9c7fed8b3da9da82cc3eede2f"
+# (platform.system(), platform.machine()) pairs GF 3.12 and the pinned wheels are installed for
+PLATFORMS = {("Linux", "x86_64"), ("Linux", "AMD64"), ("Darwin", "arm64")}
 WHEELS = {"pgf": "1.1", "clingo": "5.8.2"}
 RGL_RELEASE = "20250812"
 RGL_URL = "https://github.com/GrammaticalFramework/gf-rgl/archive/refs/tags/%s.tar.gz" % RGL_RELEASE
@@ -35,6 +40,7 @@ VERSIONS = ("import json, sys\nfrom importlib import metadata\nout = {}\n"
             "    except metadata.PackageNotFoundError:\n        out[name] = None\n"
             "out['virtualenv'] = sys.prefix != sys.base_prefix\nprint(json.dumps(out))\n")
 WRAPPER = '#!/bin/sh\nLD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} exec %s "$@"\n'
+WRAPPER_MACOS = '#!/bin/sh\nDYLD_LIBRARY_PATH=%s${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH} exec %s "$@"\n'
 
 
 VENV_COMMAND = "python3 -m venv .venv"
@@ -106,9 +112,16 @@ def gf_binary(environ=None):
 def check_platform(system=None, machine=None):
     system = system or platform.system()
     machine = machine or platform.machine()
-    if system != "Linux" or machine not in ("x86_64", "AMD64"):
+    if (system, machine) not in PLATFORMS:
         raise Refused("the grammar tools are not supported on %s %s: GF 3.12 and pgf 1.1 are installed for "
-                      "Linux x86_64 only; %s" % (system, machine, BY_HAND))
+                      "Linux x86_64 and macOS arm64 only; %s" % (system, machine, BY_HAND))
+
+
+def gf_package(system=None):
+    """(url, sha256) of GF's release package for <system>: the macOS installer package on Darwin, else the Debian
+    package."""
+    system = system or platform.system()
+    return (GF_MACOS_URL, GF_MACOS_SHA256) if system == "Darwin" else (GF_URL, GF_SHA256)
 
 
 def versions(python):
@@ -177,9 +190,13 @@ def download(url, into, what="GF", by_hand=BY_HAND):
         raise Refused("%s could not be downloaded from %s: %s; or %s" % (what, url, why, by_hand))
 
 
-def install_gf(target=None, url=GF_URL, sha256=GF_SHA256, which=shutil.which):
-    """GF at <target> (the install path): downloaded and its sha256 checked; unpacked by tools_deb, without
-    dpkg-deb; wrapped."""
+def install_gf(target=None, url=None, sha256=None, which=shutil.which, system=None):
+    """GF at <target> (the install path): the package for <system> downloaded and its sha256 checked; unpacked (a
+    Debian package by tools_deb, without dpkg-deb; a macOS installer package by pkgutil, without installing it);
+    wrapped."""
+    system = system or platform.system()
+    default_url, default_sha256 = gf_package(system)
+    url, sha256 = url or default_url, sha256 or default_sha256
     target = pathlib.Path(target or gf_home())
     version = gf_version(target / "bin" / "gf")
     if version and version.startswith(GF_VERSION):
@@ -188,17 +205,20 @@ def install_gf(target=None, url=GF_URL, sha256=GF_SHA256, which=shutil.which):
     target.parent.mkdir(parents=True, exist_ok=True)
     work = pathlib.Path(tempfile.mkdtemp(prefix=".gf-", dir=target.parent))
     try:
-        deb = work / "gf.deb"
-        download(url, deb)
-        digest = hashlib.sha256(deb.read_bytes()).hexdigest()
+        package = work / ("gf.pkg" if system == "Darwin" else "gf.deb")
+        download(url, package)
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
         if digest != sha256:
             raise Refused("the download from %s has sha256 %s, not %s: nothing is installed" % (url, digest, sha256))
         root = work / "gf"
         try:
-            tools_deb.unpack(deb, root, install_wheel, which)
+            if system == "Darwin":
+                unpack_pkg(package, root)
+            else:
+                tools_deb.unpack(package, root, install_wheel, which)
         except (OSError, tarfile.TarError, ValueError) as why:
             raise Refused("GF's package %s could not be unpacked: %s" % (url, why)) from None
-        write_wrapper(root, target)
+        write_wrapper(root, target, system)
         if target.exists():
             shutil.rmtree(target)
         os.rename(root, target)
@@ -209,13 +229,33 @@ def install_gf(target=None, url=GF_URL, sha256=GF_SHA256, which=shutil.which):
     print("gf %s downloaded" % GF_VERSION)
 
 
-def write_wrapper(root, target):
-    """bin/gf: runs <target>/usr/bin/gf with its libraries on LD_LIBRARY_PATH (paths as they are once moved)."""
-    libs = [target / "usr" / "lib"] + sorted(target / "usr" / "lib" / path.name
-                                             for path in (root / "usr" / "lib").glob("*-ghc-*") if path.is_dir())
+def unpack_pkg(pkg, root):
+    """The macOS installer package <pkg> expanded by pkgutil, its payload's usr/ tree moved to <root>/usr. Nothing is
+    installed: the package's Python binding (under Library/) is left out, as pgf comes from its pinned wheel."""
+    expanded = root.parent / "pkg"
+    done = subprocess.run(["pkgutil", "--expand-full", str(pkg), str(expanded)], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True)
+    if done.returncode:
+        raise Refused("GF's package %s could not be expanded by pkgutil: %s" % (pkg, done.stderr.strip()[-300:]))
+    usr = expanded / "Payload" / "usr"
+    if not (usr / "local" / "bin" / "gf").is_file():
+        raise Refused("GF's package %s holds no usr/local/bin/gf" % pkg)
+    root.mkdir(parents=True)
+    os.rename(usr, root / "usr")
+
+
+def write_wrapper(root, target, system=None):
+    """bin/gf: runs GF with its libraries on the library path (paths as they are once moved): on Linux
+    <target>/usr/bin/gf with LD_LIBRARY_PATH, on macOS <target>/usr/local/bin/gf with DYLD_LIBRARY_PATH."""
+    system = system or platform.system()
     (root / "bin").mkdir(exist_ok=True)
     wrapper = root / "bin" / "gf"
-    wrapper.write_text(WRAPPER % (":".join(map(str, libs)), target / "usr" / "bin" / "gf"))
+    if system == "Darwin":
+        wrapper.write_text(WRAPPER_MACOS % (target / "usr" / "local" / "lib", target / "usr" / "local" / "bin" / "gf"))
+    else:
+        libs = [target / "usr" / "lib"] + sorted(target / "usr" / "lib" / path.name
+                                                 for path in (root / "usr" / "lib").glob("*-ghc-*") if path.is_dir())
+        wrapper.write_text(WRAPPER % (":".join(map(str, libs)), target / "usr" / "bin" / "gf"))
     wrapper.chmod(0o755)
 
 
